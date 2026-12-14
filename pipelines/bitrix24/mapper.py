@@ -141,6 +141,16 @@ def transform_event(config: Config, mappings: list[MappingEntry], event: dict[st
                     continue
             uri_compute = (prop.get("URI") or {}).get("compute") or {}
             uri_expression = uri_compute.get("xquery")
+            qname = prop.get("QName") or {}
+            if (uri_expression and qname.get("NameSpace") == "https://example.org/bitrix24#"
+                    and qname.get("PrefixedName", "").rsplit(":", 1)[-1] == "owner"):
+                owner_type = str(payload.get("OWNER_TYPE_ID"))
+                owner_id = str(normalize_uri_id(payload.get("OWNER_ID")))
+                if (owner_type not in {"1", "2"} or not re.fullmatch(r"[0-9]+", owner_id)
+                        or not owner_id.strip("0")):
+                    # CCCR attempts to add an empty IRI when the owner expression returns ().
+                    # Omit the property before loading the schema.
+                    continue
             binding_type = re.search(
                 r"entityTypeId/text\(\)\s*=\s*'([0-9]+)'", uri_expression or ""
             )

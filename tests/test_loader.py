@@ -113,6 +113,63 @@ class ConfigTests(unittest.TestCase):
             self.assertIn(b'https://example.org/bitrix24/deal/81',activity_rdf)
             self.assertIn(b'https://example.org/bitrix24/deal/82',activity_rdf)
 
+    @unittest.skipUnless(importlib.util.find_spec('cccr_py'), 'native CCCR unavailable')
+    def test_activity_owner_iri_requires_supported_type_and_valid_id(self):
+        rdf = '{http://www.w3.org/1999/02/22-rdf-syntax-ns#}'
+        b24 = '{https://example.org/bitrix24#}'
+        base = 'https://example.org/bitrix24/'
+        modified = '2026-11-13T09:30:00Z'
+        cases = [
+            ('39', '81', None),
+            (1, ' 81 ', base + 'lead/81'),
+            ('2', '81', base + 'deal/81'),
+            ('1', None, None),
+            ('2', '', None),
+            ('2', '0', None),
+            ('2', 'bad id', None),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = load_test_config(tmp)
+            mappings = load_mappings(config)
+            for owner_type, owner_id, owner_iri in cases:
+                with self.subTest(owner_type=owner_type, owner_id=owner_id):
+                    event = {
+                        'payload': {
+                            'ID': '7', 'SUBJECT': 'Synthetic activity',
+                            'TYPE_ID': '2', 'RESPONSIBLE_ID': '12', 'LAST_UPDATED': modified,
+                            'OWNER_TYPE_ID': owner_type, 'OWNER_ID': owner_id,
+                        },
+                        'bindings': [
+                            {'entityTypeId': 39, 'entityId': 83},
+                            {'entityTypeId': 1, 'entityId': 82},
+                            {'entityTypeId': 2, 'entityId': 84},
+                        ],
+                    }
+                    graph = ET.fromstring(transform_event(config, mappings, event, 'activity/7/event.json'))
+                    descriptions = graph.findall(f"{rdf}Description[@{rdf}about='{base}activity/7']")
+                    self.assertTrue(descriptions)
+                    for node in graph.iter():
+                        for attribute in (rdf + 'about', rdf + 'resource'):
+                            if attribute in node.attrib:
+                                self.assertTrue(node.attrib[attribute].startswith(base))
+                    properties = [node for description in descriptions for node in description]
+                    self.assertEqual(
+                        [node.get(rdf + 'resource') for node in properties if node.tag == b24 + 'owner'],
+                        [owner_iri] if owner_iri else [],
+                    )
+                    self.assertEqual(
+                        {(node.tag, node.get(rdf + 'resource')) for node in properties
+                         if node.tag.startswith(b24 + 'binding')},
+                        {(b24 + 'bindingLead', base + 'lead/82'), (b24 + 'bindingDeal', base + 'deal/84')},
+                    )
+                    literals = {node.tag: node for node in properties}
+                    self.assertEqual(literals[b24 + 'subject'].text, 'Synthetic activity')
+                    self.assertEqual(literals[b24 + 'ownerTypeId'].text, str(owner_type))
+                    self.assertEqual(literals[b24 + 'responsible'].get(rdf + 'resource'), base + 'user/12')
+                    self.assertEqual(literals[b24 + 'modifiedAt'].text, modified)
+                    self.assertEqual(literals[b24 + 'modifiedAt'].get(rdf + 'datatype'),
+                                     'http://www.w3.org/2001/XMLSchema#dateTime')
+
     def test_uri_matches_legacy_namespace(self):
         key='portal-a/deal/42'
         expected='urn:bitrix24:entity:portal-a:deal:'+hashlib.sha256(key.encode()).hexdigest()
