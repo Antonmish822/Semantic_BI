@@ -141,6 +141,7 @@ class LoaderV2Tests(unittest.TestCase):
             manifest['counts'] = {'lead': 1}
             key, digest = add_manifest(objects, manifest)
             cp = Checkpoint(cfg.checkpoint_path); cp.bind_store_v2('fuseki', 'isolated')
+            cp.set_meta('epoch_id', 'local-20261113T080000Z-base')
             rdf = MemoryRdf()
             try:
                 with patch('pipelines.bitrix24.v2.runner.transform_event', return_value=b'<rdf/>'):
