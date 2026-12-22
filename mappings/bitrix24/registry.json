@@ -40,5 +40,10 @@
     "manifest": "schemas/source.json",
     "pattern": "^source/[^/]+/[^/]+\\.json$",
     "match": "fullmatch"
+  },
+  {
+    "manifest": "schemas/lead_status.json",
+    "pattern": "^lead_status/[^/]+/[^/]+\\.json$",
+    "match": "fullmatch"
   }
 ]
