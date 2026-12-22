@@ -103,6 +103,15 @@ class Checkpoint:
                 deleted=excluded.deleted""",
                 (key, uri, event_id, modified, source_key, sha256, mapping_version, int(deleted)))
 
+    def initialize_entities(self, rows, mapping_version: str) -> None:
+        """Populate a new checkpoint in one transaction after verified bulk import."""
+        with self.db:
+            if self.db.execute("SELECT 1 FROM entities LIMIT 1").fetchone():
+                raise RuntimeError("Bulk initialization requires an empty checkpoint")
+            self.db.executemany("""INSERT INTO entities(entity_key,graph_uri,event_id,
+                source_modified_at,source_key,sha256,mapping_version,deleted)
+                VALUES(?,?,?,?,?,?,?,0)""", ((*row, mapping_version) for row in rows))
+
     def active_entities(self):
         return self.db.execute("SELECT * FROM entities WHERE deleted=0").fetchall()
 

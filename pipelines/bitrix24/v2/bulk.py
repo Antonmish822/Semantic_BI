@@ -194,9 +194,8 @@ def confirm(s3, config, directory, checkpoint_path, expected_sha, confirm_reposi
         temporary = target.with_name(target.name + '.building-' + os.urandom(8).hex())
         checkpoint = Checkpoint(temporary)
         checkpoint.bind_store_v2('graphdb', config.store_url + '/repositories/' + confirm_repository + '/rdf-graphs/service')
-        for key, uri, event_id, modified, source_key, checksum in db.execute(
-                'SELECT entity_key,graph_uri,event_id,modified,source_key,sha FROM records'):
-            checkpoint.save_entity(key, uri, event_id, modified, False, source_key, checksum, fingerprint)
+        checkpoint.initialize_entities(db.execute(
+            'SELECT entity_key,graph_uri,event_id,modified,source_key,sha FROM records'), fingerprint)
         checkpoint.finish_v2_run(manifest['run_id'], prepared['manifest_key'], manifest.get('created_at'),
                                  'local_snapshot', manifest['epoch_id'], digest, fingerprint)
         if archive:
