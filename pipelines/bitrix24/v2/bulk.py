@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -104,7 +105,7 @@ def prepare(s3, config, key, digest, directory, batch_size=500):
         result = {'manifest_key': key, 'manifest_sha256': actual, 'epoch_id': manifest['epoch_id'],
                   'mapping_version': fingerprint, 'entities': count,
                   'triples': db.execute('SELECT coalesce(sum(triples),0) FROM records').fetchone()[0],
-                  'parts': dict(db.execute('SELECT n,sha FROM parts'))}
+                  'parts': {str(n): sha for n, sha in db.execute('SELECT n,sha FROM parts')}}
         temp = root / 'prepared.json.tmp'
         temp.write_bytes(canonical_json(result))
         os.replace(temp, root / 'prepared.json')
@@ -147,28 +148,46 @@ def confirm(s3, config, directory, checkpoint_path, expected_sha, confirm_reposi
         target = Path(checkpoint_path)
         if target.exists():
             raise ValueError('Checkpoint must be a new file')
-        # Verify each explicit named graph against the native projection before binding a checkpoint.
-        for key, uri, event_id, modified, source_key, checksum, triples in db.execute(
-                'SELECT entity_key,graph_uri,event_id,modified,source_key,sha,triples FROM records'):
-            ref = refs.pop(source_key, None)
-            if not ref or ref['sha256'] != checksum or ref['event_id'] != event_id or uri != entity_graph_uri(config.graph_namespace, key):
-                raise ValueError('Journal differs from manifest')
-            event, verified_key, _ = _verify_ref(s3, config, ref)
-            if verified_key != key or event['source_modified_at'] != modified:
-                raise ValueError('Journal event metadata mismatch')
-            expected = _graph(config, mappings, event, source_key[len(config.events_prefix):], uri)
-            response = requests.get(config.store_url + '/repositories/' + confirm_repository + '/rdf-graphs/service',
-                                    params={'graph': uri, 'infer': 'false'},
-                                    headers={'Accept': 'application/rdf+xml'},
-                                    auth=(config.store_username, config.store_password) if config.store_username else None,
-                                    timeout=config.store_timeout)
-            if response.status_code == 404 and not len(expected):
-                actual = Graph()
-            else:
+        expected_graphs = {row[0] for row in db.execute('SELECT graph_uri FROM records WHERE triples > 0')}
+        response = requests.get(config.store_url + '/repositories/' + confirm_repository + '/contexts',
+                                 headers={'Accept': 'application/sparql-results+json'},
+                                 auth=(config.store_username, config.store_password) if config.store_username else None,
+                                 timeout=config.store_timeout)
+        response.raise_for_status()
+        actual_graphs = {row['contextID']['value'] for row in response.json()['results']['bindings']}
+        if actual_graphs != expected_graphs:
+            raise ValueError('GraphDB named graph set differs from prepared import')
+        del response, actual_graphs, expected_graphs
+        # Compare explicit GraphDB data with the checksummed native projections.
+        # Fetch small groups of contexts to avoid one HTTP request per entity.
+        index = 0
+        for (part,) in db.execute('SELECT n FROM parts ORDER BY n'):
+            expected = Dataset()
+            expected.parse(root / f'part-{part:06d}.nq', format='nquads')
+            rows = iter(db.execute('SELECT entity_key,graph_uri,event_id,modified,source_key,sha,triples '
+                                   'FROM records WHERE part=?', (part,)))
+            while batch := list(islice(rows, 20)):
+                params = [('infer', 'false')] + [('context', '<' + row[1] + '>') for row in batch]
+                response = requests.get(config.store_url + '/repositories/' + confirm_repository + '/statements',
+                                        params=params, headers={'Accept': 'application/n-quads'},
+                                        auth=(config.store_username, config.store_password) if config.store_username else None,
+                                        timeout=config.store_timeout)
                 response.raise_for_status()
-                actual = Graph().parse(data=response.content, format='xml')
-            if len(expected) != triples or not isomorphic(expected, actual):
-                raise ValueError('GraphDB graph differs from native projection')
+                actual = Dataset()
+                actual.parse(data=response.content, format='nquads')
+                for key, uri, event_id, modified, source_key, checksum, triples in batch:
+                    ref = refs.pop(source_key, None)
+                    if not ref or ref['sha256'] != checksum or ref['event_id'] != event_id or uri != entity_graph_uri(config.graph_namespace, key):
+                        raise ValueError('Journal differs from manifest')
+                    event, verified_key, _ = _verify_ref(s3, config, ref)
+                    if verified_key != key or event['source_modified_at'] != modified:
+                        raise ValueError('Journal event metadata mismatch')
+                    expected_graph = expected.graph(URIRef(uri))
+                    if len(expected_graph) != triples or not isomorphic(expected_graph, actual.graph(URIRef(uri))):
+                        raise ValueError('GraphDB graph differs from native projection')
+                    index += 1
+                if index % 1000 == 0:
+                    print(f'Verified {index} named graphs', flush=True)
         if refs:
             raise ValueError('Journal is incomplete')
         target.parent.mkdir(parents=True, exist_ok=True)
