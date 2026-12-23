@@ -12,14 +12,20 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, quote_plus, urlsplit
+from urllib.parse import quote, quote_plus, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 
+try:
+    from .stats_cache import StatsCache
+except ImportError:
+    from stats_cache import StatsCache
+
 ROOT = Path(__file__).resolve().parent
-CACHE_SECONDS = 20
-CACHE: dict[str, object] = {"at": 0.0, "payload": None}
 ARCHIVE_CHECK: dict[str, object] = {}
-CACHE_LOCK = threading.Lock()
+STATS_CACHE = None
+STATS_CACHE_LOCK = threading.Lock()
+OVERVIEW_STORE = {"at": 0.0, "busy": False, "data": None}
+OVERVIEW_LOCK = threading.Lock()
 
 
 def load_dotenv() -> None:
@@ -74,14 +80,27 @@ class RDFStoreClient:
             result = json.loads(response.read().decode("utf-8"))
         return result.get("results", {}).get("bindings", [])
 
+    def graph_uris(self) -> set[str]:
+        if self.backend != "graphdb":
+            query = load_query("graphs_in_scope.rq", self.graph_prefix)
+            return {row["g"]["value"] for row in self.select(query)}
+        headers = {"Accept": "application/sparql-results+json"}
+        if self.username:
+            token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode("ascii")
+            headers["Authorization"] = f"Basic {token}"
+        request = Request(self.query_url + "/contexts", headers=headers)
+        with urlopen(request, timeout=self.timeout) as response:
+            rows = json.load(response)["results"]["bindings"]
+        return {row["contextID"]["value"] for row in rows
+                if row["contextID"].get("type") == "uri"
+                and row["contextID"]["value"].startswith(self.graph_prefix)}
+
     def stats(self) -> dict[str, object]:
-        graph_query = load_query("graphs_in_scope.rq", self.graph_prefix)
         date_query = load_query("graphs_by_created_at.rq", self.graph_prefix)
-        graph_rows = self.select(graph_query)
+        graph_uris = self.graph_uris()
         date_rows = self.select(date_query)
         counts: dict[str, int] = {}
-        for row in graph_rows:
-            graph = row["g"]["value"]
+        for graph in graph_uris:
             tail = graph[len(self.graph_prefix):]
             entity_type = tail.split(":", 1)[0] if ":" in tail else "unknown"
             if not entity_type.replace("_", "").replace("-", "").isalnum():
@@ -97,7 +116,7 @@ class RDFStoreClient:
         return {
             "backend": self.backend,
             "backend_name": self.backend_name,
-            "total_graphs": len(graph_rows),
+            "total_graphs": len(graph_uris),
             "dated_graphs": sum(item["graphs"] for item in timeline),
             "by_type": dict(sorted(counts.items(), key=lambda item: (-item[1], item[0]))),
             "by_date": timeline,
@@ -296,17 +315,34 @@ def exporter_status() -> dict[str, object]:
                 "checked_at": datetime.now(timezone.utc).isoformat()}
 
 
+def cached_monitor_stats() -> dict[str, object]:
+    # Share one expensive RDF query sequence across browser sessions.
+    client = create_store_client()
+    client.timeout = max(client.timeout, 180)
+    with OVERVIEW_LOCK:
+        if not OVERVIEW_STORE["busy"] and time.monotonic() - OVERVIEW_STORE["at"] > 300:
+            OVERVIEW_STORE["busy"] = True
+            def refresh():
+                started = time.monotonic()
+                try:
+                    data = client.monitor_stats()
+                    data["query_seconds"] = round(time.monotonic() - started, 3)
+                except (HTTPError, URLError, TimeoutError, ValueError, KeyError, OSError):
+                    data = {"available": False, "backend": client.backend,
+                            "backend_name": client.backend_name, "error": "store_unavailable",
+                            "checked_at": datetime.now(timezone.utc).isoformat()}
+                finally:
+                    with OVERVIEW_LOCK:
+                        if "data" in locals():
+                            OVERVIEW_STORE["data"] = data
+                        OVERVIEW_STORE["at"] = time.monotonic()
+                        OVERVIEW_STORE["busy"] = False
+            threading.Thread(target=refresh, daemon=True).start()
+        return dict(OVERVIEW_STORE["data"] or {"available": False, "backend_name": client.backend_name,
+                                              "error": "store_query_pending"})
+
 def get_overview() -> dict[str, object]:
-    store_client = create_store_client()
-    started = time.monotonic()
-    try:
-        store = store_client.monitor_stats()
-    except (HTTPError, URLError, TimeoutError, ValueError, KeyError, OSError) as exc:
-        store = {"available": False, "backend": store_client.backend,
-                 "backend_name": store_client.backend_name,
-                 "error": type(exc).__name__,
-                 "checked_at": datetime.now(timezone.utc).isoformat()}
-    store["query_seconds"] = round(time.monotonic() - started, 3)
+    store = cached_monitor_stats()
     sync = loader_status()
     exporter = exporter_status()
     checkpoint_run = sync.get("last_run_id", sync.get("applied_tip_run_id"))
@@ -323,16 +359,20 @@ def get_overview() -> dict[str, object]:
             "checked_at": datetime.now(timezone.utc).isoformat()}
 
 
-def get_stats() -> dict[str, object]:
-    now = time.monotonic()
-    with CACHE_LOCK:
-        cached = CACHE.get("payload")
-        if cached is not None and now - float(CACHE["at"]) < CACHE_SECONDS:
-            return cached  # type: ignore[return-value]
-        payload = create_store_client().stats()
-        CACHE["at"] = now
-        CACHE["payload"] = payload
-        return payload
+def get_stats() -> tuple[int, dict]:
+    global STATS_CACHE
+    with STATS_CACHE_LOCK:
+        if STATS_CACHE is None:
+            client = create_store_client()
+            identity = json.dumps([client.backend, client.query_url, client.graph_prefix])
+            STATS_CACHE = StatsCache(
+                Path(os.environ.get("STATS_CACHE_PATH", "/tmp/semantic-bi-stats.json")),
+                identity, client.stats,
+                int(os.environ.get("STATS_REFRESH_SECONDS", "600")),
+                int(os.environ.get("STATS_RETRY_SECONDS", "60")),
+            )
+        cache = STATS_CACHE
+    return cache.get()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -342,10 +382,28 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path in {"/", "/index.html"}:
             self._send_file(ROOT / "static" / "index.html", "text/html; charset=utf-8")
+        elif path.startswith("/api/audit/"):
+            try:
+                from audit_reports import api
+            except ImportError:
+                from pipelines.bitrix24.audit.reports import api
+            try:
+                root = os.environ.get("AUDIT_REPORT_DIR", "/var/lib/semantic-bi/audit-reports")
+                query = parse_qs(urlsplit(self.path).query)
+                limit = int(query.get("limit", ["30"])[0])
+                identity = {"repository": os.environ.get("GRAPHDB_REPOSITORY"),
+                            "portal_id": os.environ.get("S3_PORTAL_ID")}
+                current = loader_status()
+                identity.update({k: current.get(k) for k in ("epoch_id", "base_manifest_sha256")})
+                data = api(root, path, limit, identity)
+                self._send(200, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            except (OSError, ValueError, KeyError, TypeError):
+                self._send(404, b'{"error":"audit_unavailable"}', "application/json; charset=utf-8")
         elif path == "/api/stats":
             try:
-                body = json.dumps(get_stats(), ensure_ascii=False).encode("utf-8")
-                self._send(200, body, "application/json; charset=utf-8")
+                status, payload = get_stats()
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self._send(status, body, "application/json; charset=utf-8")
             except (HTTPError, URLError, TimeoutError, ValueError, KeyError, OSError) as exc:
                 # Do not return RDF-store error bodies or credentials to the browser.
                 message = "RDF-хранилище недоступно или отклонило SPARQL-запрос"
