@@ -51,7 +51,7 @@ class ConfigTests(unittest.TestCase):
             for backend in ('fuseki','graphdb'):
                 cfg=load_test_config(tmp,backend)
                 self.assertEqual(cfg.backend,backend)
-                self.assertEqual(len(load_mappings(cfg)),7)
+                self.assertEqual(len(load_mappings(cfg)),8)
                 self.assertEqual(cfg.graph_namespace,'urn:bitrix24:entity')
             p=Path(tmp)/'config.yaml'
             p.write_text(config_text('unknown'))

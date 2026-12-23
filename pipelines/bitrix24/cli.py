@@ -42,7 +42,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Bitrix24 S3 manifests → named RDF graphs")
     parser.add_argument("--config", type=Path, default=Path("deploy/loader/config.yaml"))
     parser.add_argument("--once", action="store_true", help="Выполнить один цикл")
-    parser.add_argument("--apply-backfill-key", help="Явно применить lead-only backfill manifest")
+    parser.add_argument("--apply-backfill-key", help="Явно применить lead-only или deal-only backfill manifest")
     parser.add_argument("--apply-backfill-sha256", help="SHA-256 указанного backfill manifest")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
@@ -67,6 +67,7 @@ def main(argv=None):
                 "contract_version": 2,
                 "epoch_id": checkpoint.get_meta("epoch_id"),
                 "base_manifest_sha256": checkpoint.get_meta("base_manifest_sha256"),
+                "snapshot_archive_sha256": checkpoint.get_meta("snapshot_archive_sha256"),
                 "applied_tip_run_id": checkpoint.get_meta("applied_tip_run_id") or None,
                 "applied_tip_manifest_sha256": checkpoint.get_meta("applied_tip_manifest_sha256") or None,
                 "observed_state_revision": int(checkpoint.get_meta("observed_state_revision") or 0),

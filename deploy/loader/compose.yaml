@@ -26,10 +26,12 @@ services:
       DASHBOARD_ENV_FILE: /run/secrets/dashboard_env
       DASHBOARD_HOST: 0.0.0.0
       DASHBOARD_PORT: "8080"
+      STATS_CACHE_PATH: /var/cache/semantic-bi/stats.json
     secrets:
       - dashboard_env
     volumes:
       - loader_state:/var/lib/semantic-bi:ro
+      - monitor_cache:/var/cache/semantic-bi
     ports:
       - "127.0.0.1:8080:8080"
     networks:
@@ -41,6 +43,7 @@ secrets:
   dashboard_env:
     file: ../../rdf_store_monitor/.env
 volumes:
+  monitor_cache:
   loader_state:
     external: true
     name: semantic_bi_loader_state_migrated

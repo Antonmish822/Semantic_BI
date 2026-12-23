@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import threading
@@ -14,10 +15,15 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, quote_plus, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 
+try:
+    from .stats_cache import StatsCache
+except ImportError:
+    from stats_cache import StatsCache
+
 ROOT = Path(__file__).resolve().parent
-CACHE_SECONDS = 20
-CACHE: dict[str, object] = {"at": 0.0, "payload": None}
-CACHE_LOCK = threading.Lock()
+ARCHIVE_CHECK: dict[str, object] = {}
+STATS_CACHE = None
+STATS_CACHE_LOCK = threading.Lock()
 OVERVIEW_STORE = {"at": 0.0, "busy": False, "data": None}
 OVERVIEW_LOCK = threading.Lock()
 
@@ -74,14 +80,27 @@ class RDFStoreClient:
             result = json.loads(response.read().decode("utf-8"))
         return result.get("results", {}).get("bindings", [])
 
+    def graph_uris(self) -> set[str]:
+        if self.backend != "graphdb":
+            query = load_query("graphs_in_scope.rq", self.graph_prefix)
+            return {row["g"]["value"] for row in self.select(query)}
+        headers = {"Accept": "application/sparql-results+json"}
+        if self.username:
+            token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode("ascii")
+            headers["Authorization"] = f"Basic {token}"
+        request = Request(self.query_url + "/contexts", headers=headers)
+        with urlopen(request, timeout=self.timeout) as response:
+            rows = json.load(response)["results"]["bindings"]
+        return {row["contextID"]["value"] for row in rows
+                if row["contextID"].get("type") == "uri"
+                and row["contextID"]["value"].startswith(self.graph_prefix)}
+
     def stats(self) -> dict[str, object]:
-        graph_query = load_query("graphs_in_scope.rq", self.graph_prefix)
         date_query = load_query("graphs_by_created_at.rq", self.graph_prefix)
-        graph_rows = self.select(graph_query)
+        graph_uris = self.graph_uris()
         date_rows = self.select(date_query)
         counts: dict[str, int] = {}
-        for row in graph_rows:
-            graph = row["g"]["value"]
+        for graph in graph_uris:
             tail = graph[len(self.graph_prefix):]
             entity_type = tail.split(":", 1)[0] if ":" in tail else "unknown"
             if not entity_type.replace("_", "").replace("-", "").isalnum():
@@ -97,7 +116,7 @@ class RDFStoreClient:
         return {
             "backend": self.backend,
             "backend_name": self.backend_name,
-            "total_graphs": len(graph_rows),
+            "total_graphs": len(graph_uris),
             "dated_graphs": sum(item["graphs"] for item in timeline),
             "by_type": dict(sorted(counts.items(), key=lambda item: (-item[1], item[0]))),
             "by_date": timeline,
@@ -218,6 +237,22 @@ def loader_status() -> dict[str, object]:
         # keep the UI's historical field while preserving the original value.
         if not value.get("last_run_id") and "applied_tip_run_id" in value:
             value["last_run_id"] = value["applied_tip_run_id"]
+        expected = value.get("snapshot_archive_sha256")
+        if expected:
+            path = os.environ.get("SNAPSHOT_ARCHIVE_PATH", "")
+            try:
+                archive = Path(path)
+                stat = archive.stat()
+                identity = (str(archive), stat.st_size, stat.st_mtime_ns)
+                if ARCHIVE_CHECK.get("identity") != identity:
+                    digest = hashlib.sha256()
+                    with archive.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    ARCHIVE_CHECK.update(identity=identity, sha256=digest.hexdigest())
+                value["archive_verified"] = ARCHIVE_CHECK.get("sha256") == expected
+            except (OSError, ValueError):
+                value["archive_verified"] = False
         return value
     except (OSError, ValueError, KeyError, TypeError):
         return {"state": "unknown", "reason": "status_file_invalid"}
@@ -250,7 +285,12 @@ def exporter_status() -> dict[str, object]:
             if not isinstance(run_id, str) or not run_id:
                 return {"state": "unknown", "reason": "exporter_state_has_no_run"}
             manifest_key = (state.get("last_manifest_key") or f"{prefix}runs/{run_id}/manifest.json") if is_v2 else f"{prefix}runs/{run_id}/manifest.json"
-        manifest = json.loads(client.get_object(Bucket=bucket, Key=manifest_key)["Body"].read())
+        body = client.get_object(Bucket=bucket, Key=manifest_key)["Body"].read()
+        manifest = json.loads(body)
+        if is_v2:
+            expected_sha = state.get("tip_manifest_sha256") if run_id else state.get("base_manifest_sha256")
+            if hashlib.sha256(body).hexdigest() != expected_sha:
+                return {"state": "unavailable", "reason": "manifest_sha_mismatch"}
         if is_v2:
             # In contract v2 the manifest is committed by the state pointer;
             # status.json is diagnostic and does not determine completeness.
@@ -264,6 +304,9 @@ def exporter_status() -> dict[str, object]:
                 run_status = "missing"
         return {"state": "available", "last_run_id": run_id,
                 "tip_run_id": run_id if is_v2 else None,
+                "epoch_id": state.get("epoch_id") if is_v2 else None,
+                "base_manifest_sha256": state.get("base_manifest_sha256") if is_v2 else None,
+                "revision": state.get("revision") if is_v2 else None,
                 "run_status": run_status, "mode": manifest.get("mode"),
                 "created_at": manifest.get("created_at"),
                 "checked_at": datetime.now(timezone.utc).isoformat()}
@@ -307,22 +350,29 @@ def get_overview() -> dict[str, object]:
     if exporter.get("state") == "available" and exporter.get("run_status") == "complete":
         has_checkpoint_pointer = "last_run_id" in sync or "applied_tip_run_id" in sync
         sync["caught_up"] = checkpoint_run == exporter_run if has_checkpoint_pointer else None
+        if exporter.get("epoch_id"):
+            sync["caught_up"] = (sync["caught_up"] and sync.get("epoch_id") == exporter["epoch_id"]
+                                 and sync.get("base_manifest_sha256") == exporter.get("base_manifest_sha256"))
         sync["exporter_run_id"] = exporter_run
         sync["exporter_run_status"] = exporter.get("run_status")
     return {"sync": sync, "exporter": exporter, "store": store,
             "checked_at": datetime.now(timezone.utc).isoformat()}
 
 
-def get_stats() -> dict[str, object]:
-    now = time.monotonic()
-    with CACHE_LOCK:
-        cached = CACHE.get("payload")
-        if cached is not None and now - float(CACHE["at"]) < CACHE_SECONDS:
-            return cached  # type: ignore[return-value]
-        payload = create_store_client().stats()
-        CACHE["at"] = now
-        CACHE["payload"] = payload
-        return payload
+def get_stats() -> tuple[int, dict]:
+    global STATS_CACHE
+    with STATS_CACHE_LOCK:
+        if STATS_CACHE is None:
+            client = create_store_client()
+            identity = json.dumps([client.backend, client.query_url, client.graph_prefix])
+            STATS_CACHE = StatsCache(
+                Path(os.environ.get("STATS_CACHE_PATH", "/tmp/semantic-bi-stats.json")),
+                identity, client.stats,
+                int(os.environ.get("STATS_REFRESH_SECONDS", "600")),
+                int(os.environ.get("STATS_RETRY_SECONDS", "60")),
+            )
+        cache = STATS_CACHE
+    return cache.get()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -351,8 +401,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(404, b'{"error":"audit_unavailable"}', "application/json; charset=utf-8")
         elif path == "/api/stats":
             try:
-                body = json.dumps(get_stats(), ensure_ascii=False).encode("utf-8")
-                self._send(200, body, "application/json; charset=utf-8")
+                status, payload = get_stats()
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self._send(status, body, "application/json; charset=utf-8")
             except (HTTPError, URLError, TimeoutError, ValueError, KeyError, OSError) as exc:
                 # Do not return RDF-store error bodies or credentials to the browser.
                 message = "RDF-хранилище недоступно или отклонило SPARQL-запрос"

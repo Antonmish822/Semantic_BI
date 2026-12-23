@@ -141,6 +141,7 @@ class LoaderV2Tests(unittest.TestCase):
             manifest['counts'] = {'lead': 1}
             key, digest = add_manifest(objects, manifest)
             cp = Checkpoint(cfg.checkpoint_path); cp.bind_store_v2('fuseki', 'isolated')
+            cp.set_meta('epoch_id', 'local-20261113T080000Z-base')
             rdf = MemoryRdf()
             try:
                 with patch('pipelines.bitrix24.v2.runner.transform_event', return_value=b'<rdf/>'):
@@ -156,6 +157,60 @@ class LoaderV2Tests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'SHA-256 манифеста'):
                     apply_backfill_manifest(MemoryS3(objects), cfg, cp, [], rdf, key, 'f'*64)
             finally: cp.close()
+
+    def test_deal_backfill_equal_time_queued_events_and_partial_failure(self):
+        from pipelines.bitrix24.v2.runner import _apply_ref
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, objects = make_config(tmp), {}
+            portal = 'portal-test'
+            stamp = '2026-11-13T09:00:00Z'
+            old = serialize_event(portal, 'deal', {'ID':'81','TITLE':'old','DATE_MODIFY':stamp})
+            fixed = serialize_event(portal, 'deal', {'ID':'81','TITLE':'old','DATE_MODIFY':stamp,'LEAD_ID':'42'})
+            old_ref, fixed_ref = put_event(objects, portal, old), put_event(objects, portal, fixed)
+            manifest = make_manifest('20261113T120002Z-deals', 'backfill',
+                                     'local-20261113T080000Z-base', [fixed_ref])
+            key, digest = add_manifest(objects, manifest)
+            cp = Checkpoint(cfg.checkpoint_path)
+            cp.bind_store_v2('fuseki', 'isolated')
+            cp.set_meta('epoch_id', 'local-20261113T080000Z-base')
+            rdf, s3 = MemoryRdf(fail_after_write=True), MemoryS3(objects)
+            try:
+                with patch('pipelines.bitrix24.v2.runner.transform_event', return_value=b'<rdf/>'):
+                    with self.assertRaises(RuntimeError):
+                        apply_backfill_manifest(s3,cfg,cp,[],rdf,key,digest)
+                    result = apply_backfill_manifest(s3,cfg,cp,[],rdf,key,digest)
+                    self.assertEqual(result['applied'], 1)
+                    self.assertEqual(_apply_ref(s3,cfg,cp,[],old_ref,'map',rdf)[1], 'stale')
+                    replay = apply_backfill_manifest(s3,cfg,cp,[],rdf,key,digest)
+                    self.assertTrue(replay['already_applied'])
+                    self.assertEqual(replay['skipped'], 1)
+                    older = serialize_event(portal,'deal',{'ID':'81','DATE_MODIFY':'2026-11-12T09:00:00Z'})
+                    self.assertEqual(_apply_ref(s3,cfg,cp,[],put_event(objects,portal,older),'map',rdf)[1], 'stale')
+                    newer = serialize_event(portal,'deal',{'ID':'81','DATE_MODIFY':'2026-11-14T09:00:00Z','LEAD_ID':'43'})
+                    self.assertEqual(_apply_ref(s3,cfg,cp,[],put_event(objects,portal,newer),'map',rdf)[1], 'applied')
+                    self.assertEqual(apply_backfill_manifest(s3,cfg,cp,[],rdf,key,digest)['stale'], 1)
+            finally:
+                cp.close()
+
+    def test_backfill_rejects_mixed_entities_and_wrong_epoch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, objects = make_config(tmp), {}
+            refs = [put_event(objects,'portal-test',serialize_event('portal-test',e,{'ID':str(i)}))
+                    for i,e in enumerate(('deal','lead'), 1)]
+            manifest = make_manifest('20261113T120003Z-mixed','backfill','local-20261113T080000Z-base',refs)
+            key, digest = add_manifest(objects,manifest)
+            cp = Checkpoint(cfg.checkpoint_path)
+            try:
+                cp.set_meta('epoch_id','local-20261113T080000Z-base')
+                with self.assertRaisesRegex(ValueError, 'only lead or only deal'):
+                    apply_backfill_manifest(MemoryS3(objects),cfg,cp,[],MemoryRdf(),key,digest)
+                manifest['objects'] = refs[:1]; manifest['counts'] = counts(refs[:1])
+                key,digest = add_manifest(objects,manifest)
+                cp.set_meta('epoch_id','local-20261112T080000Z-other')
+                with self.assertRaisesRegex(ValueError, 'epoch'):
+                    apply_backfill_manifest(MemoryS3(objects),cfg,cp,[],MemoryRdf(),key,digest)
+            finally:
+                cp.close()
 
     def test_lead_and_deal_with_same_id_have_distinct_entity_graphs(self):
         self.assertNotEqual(entity_graph_uri('urn:test', 'portal-test/deal/81'),

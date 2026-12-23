@@ -1,0 +1,88 @@
+# Prepared deployment. Start only in the owner-approved cutover window.
+services:
+  graphdb:
+    image: semantic-bi-cutover/graphdb:20261223
+    pull_policy: never
+    container_name: semantic-bi-cutover-graphdb-20261223
+    init: true
+    restart: unless-stopped
+    cpus: 1.0
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    environment:
+      GDB_JAVA_OPTS: "-Xms256m -Xmx768m"
+    volumes:
+      - graphdb_home:/opt/graphdb/home
+      - type: bind
+        source: ${CUTOVER_DIR:?Set CUTOVER_DIR}/graphdb.license
+        target: /opt/graphdb/home/work/graphdb.license
+        read_only: true
+    ports:
+      - "127.0.0.1:7200:7200"
+    networks:
+      graphdb:
+        aliases: [graphdb, semantic-bi-graphdb-graphdb-1]
+      dev_rdf:
+        aliases: [graphdb, semantic-bi-graphdb-graphdb-1]
+    stop_grace_period: 2m
+  loader:
+    image: semantic-bi-cutover/loader:20261223
+    pull_policy: never
+    container_name: semantic-bi-cutover-loader-20261223
+    init: true
+    restart: unless-stopped
+    user: "${CUTOVER_UID:?Set CUTOVER_UID}:${CUTOVER_GID:?Set CUTOVER_GID}"
+    volumes:
+      - state:/var/lib/semantic-bi
+      - type: bind
+        source: ${CUTOVER_DIR:?Set CUTOVER_DIR}/loader.yaml
+        target: /run/secrets/loader_config
+        read_only: true
+      - type: bind
+        source: ${CUTOVER_DIR:?Set CUTOVER_DIR}/snapshot-events.zip
+        target: /snapshots/events.zip
+        read_only: true
+    networks: [graphdb]
+  monitor:
+    image: semantic-bi-cutover/monitor:20261223
+    pull_policy: never
+    container_name: semantic-bi-cutover-monitor-20261223
+    init: true
+    restart: unless-stopped
+    user: "${CUTOVER_UID:?Set CUTOVER_UID}:${CUTOVER_GID:?Set CUTOVER_GID}"
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      DASHBOARD_ENV_FILE: /run/secrets/dashboard_env
+      DASHBOARD_HOST: 0.0.0.0
+      DASHBOARD_PORT: "8080"
+      RDF_TIMEOUT: "30"
+    volumes:
+      - state:/var/lib/semantic-bi:ro
+      - type: bind
+        source: ${CUTOVER_DIR:?Set CUTOVER_DIR}/monitor.env
+        target: /run/secrets/dashboard_env
+        read_only: true
+      - type: bind
+        source: ${CUTOVER_DIR:?Set CUTOVER_DIR}/snapshot-events.zip
+        target: /snapshots/events.zip
+        read_only: true
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks: [graphdb]
+
+volumes:
+  graphdb_home:
+    external: true
+    name: semantic_bi_cutover_graphdb_20261223
+  state:
+    external: true
+    name: semantic_bi_cutover_state_20261223
+
+networks:
+  graphdb:
+    external: true
+    name: graphdb_default
+  dev_rdf:
+    external: true
+    name: semantic_bi_dev_rdf

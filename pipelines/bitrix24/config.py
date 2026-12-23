@@ -32,6 +32,7 @@ class Config:
     max_event_bytes: int
     max_objects_per_cycle: int
     max_cycle_read_seconds: int
+    snapshot_archive: Path | None
     s3_read_timeout_seconds: int
 
     @property
@@ -120,5 +121,6 @@ def load_config(path: Path) -> Config:
         max_event_bytes=positive_limit("max_event_bytes", 16 * 1024 * 1024),
         max_objects_per_cycle=positive_limit("max_objects_per_cycle", 1000000),
         max_cycle_read_seconds=positive_limit("max_cycle_read_seconds", 3600),
+        snapshot_archive=resolve(raw["snapshot_archive"]) if raw.get("snapshot_archive") else None,
         s3_read_timeout_seconds=positive_limit("s3_read_timeout_seconds", 60),
     )

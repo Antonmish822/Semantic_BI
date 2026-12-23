@@ -37,7 +37,7 @@ class GraphDBRecovery:
         )
         login.raise_for_status()
         payload = login.json()
-        authorities = payload.get("grantedAuthorities", payload.get("roles", [])) if isinstance(payload, dict) else []
+        authorities = payload.get("authorities", payload.get("grantedAuthorities", payload.get("roles", []))) if isinstance(payload, dict) else []
         if "ROLE_ADMIN" not in authorities and "ADMIN" not in authorities:
             raise PermissionError("Указанная GraphDB Recovery учётная запись не имеет роли администратора")
         return True
@@ -60,21 +60,19 @@ class GraphDBRecovery:
             return None
 
     def dataset_stats(self) -> dict[str, int]:
-        query = ("SELECT (COUNT(DISTINCT ?g) AS ?graphs) (COUNT(*) AS ?quads) "
-                 "WHERE { GRAPH ?g { ?s ?p ?o } }")
-        response = requests.post(
-            f"{self.base_url}/repositories/{quote(self.repository, safe='')}",
-            data={"query": query},
-            headers={"Accept": "application/sparql-results+json"},
-            auth=self.auth, timeout=self.timeout,
-        )
-        response.raise_for_status()
-        bindings = response.json()["results"]["bindings"]
-        if len(bindings) != 1:
-            raise ValueError("GraphDB statistics query returned an unexpected result")
-        row = bindings[0]
-        return {"named_graphs": int(row["graphs"]["value"]),
-                "named_graph_quads": int(row["quads"]["value"])}
+        # Count explicit statements through the RDF4J endpoints. A SPARQL
+        # COUNT over every quad can be expensive on an inferred repository.
+        base = f"{self.base_url}/repositories/{quote(self.repository, safe='')}"
+        contexts = requests.get(base + "/contexts", headers={"Accept": "application/sparql-results+json"},
+                                auth=self.auth, timeout=self.timeout)
+        contexts.raise_for_status()
+        names = contexts.json()["results"]["bindings"]
+        counts = []
+        for params in ({"infer": "false"}, {"infer": "false", "context": "null"}):
+            response = requests.get(base + "/size", params=params, auth=self.auth, timeout=self.timeout)
+            response.raise_for_status()
+            counts.append(int(response.text.strip()))
+        return {"named_graphs": len(names), "named_graph_quads": counts[0] - counts[1]}
 
     def create_backup(self, destination: Path, backup_id: str) -> None:
         response = requests.post(

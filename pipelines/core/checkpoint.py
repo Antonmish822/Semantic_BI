@@ -82,6 +82,22 @@ class Checkpoint:
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
 
+    def rebind_verified_copy_v2(self, old_identity: str, new_identity: str,
+                                expected_meta: dict[str, str]) -> None:
+        """Bind a verified, staged copy. The caller must verify the RDF first."""
+        if {"checkpoint_version", "contract_version", "store_backend", "store_identity"} & expected_meta.keys():
+            raise ValueError("Store identity fields cannot be overridden")
+        required = {"checkpoint_version": "2", "contract_version": "2",
+                    "store_backend": "graphdb", "store_identity": old_identity,
+                    **expected_meta}
+        if not old_identity or not new_identity or old_identity == new_identity:
+            raise ValueError("Distinct store identities are required")
+        with self.db:
+            for key, value in required.items():
+                if self.get_meta(key) != value:
+                    raise ValueError(f"Checkpoint identity mismatch: {key}")
+            self.db.execute("UPDATE meta SET value=? WHERE key='store_identity'", (new_identity,))
+
     def set_meta(self, key: str, value: str) -> None:
         with self.db:
             self.db.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
@@ -102,6 +118,15 @@ class Checkpoint:
                 mapping_version=COALESCE(excluded.mapping_version,entities.mapping_version),
                 deleted=excluded.deleted""",
                 (key, uri, event_id, modified, source_key, sha256, mapping_version, int(deleted)))
+
+    def initialize_entities(self, rows, mapping_version: str) -> None:
+        """Populate a new checkpoint in one transaction after verified bulk import."""
+        with self.db:
+            if self.db.execute("SELECT 1 FROM entities LIMIT 1").fetchone():
+                raise RuntimeError("Bulk initialization requires an empty checkpoint")
+            self.db.executemany("""INSERT INTO entities(entity_key,graph_uri,event_id,
+                source_modified_at,source_key,sha256,mapping_version,deleted)
+                VALUES(?,?,?,?,?,?,?,0)""", ((*row, mapping_version) for row in rows))
 
     def active_entities(self):
         return self.db.execute("SELECT * FROM entities WHERE deleted=0").fetchall()

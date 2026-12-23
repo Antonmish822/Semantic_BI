@@ -92,6 +92,21 @@ def validate_state(state: dict[str, Any], portal_prefix: str) -> None:
 
 
 def validate_manifest(manifest: dict[str, Any], portal_prefix: str) -> None:
+    if type(manifest.get("contract_version")) is int and manifest["contract_version"] == 3:
+        if manifest.get("mode") != "local_archive_snapshot":
+            raise ValueError("Некорректный режим контракта 3")
+        if manifest.get("portal_id") != portal_prefix.split("/")[1]:
+            raise ValueError("Портал архива не совпадает")
+        for field in ("archive_sha256", "audit_hmac_sha256"):
+            if not isinstance(manifest.get(field), str) or not HEX.fullmatch(manifest[field]):
+                raise ValueError("Некорректный SHA или подпись архива")
+        if type(manifest.get("archive_size")) is not int or manifest["archive_size"] < 1:
+            raise ValueError("Некорректный размер архива")
+        normalized = dict(manifest, contract_version=2, mode="local_snapshot")
+        if normalized.get("snapshot_profile") != "full-v1":
+            raise ValueError("Требуется полный снимок")
+        validate_manifest(normalized, portal_prefix)
+        return
     if type(manifest.get("contract_version")) is not int or manifest["contract_version"] != 2:
         raise ValueError("manifest contract_version должен быть 2")
     run_id, mode, epoch = manifest.get("run_id"), manifest.get("mode"), manifest.get("epoch_id")
@@ -112,7 +127,7 @@ def validate_manifest(manifest: dict[str, Any], portal_prefix: str) -> None:
                              or not isinstance(prev_sha, str) or not HEX.fullmatch(prev_sha)):
         raise ValueError("Некорректная ссылка предыдущего incremental")
     counts = manifest.get("counts")
-    allowed_count_keys = (set(SUPPORTED_ENTITIES), set(SUPPORTED_ENTITIES) - {"lead"})
+    allowed_count_keys = (set(SUPPORTED_ENTITIES), set(SUPPORTED_ENTITIES) - {"lead_status"}, set(SUPPORTED_ENTITIES) - {"lead_status", "lead"})
     if mode == "backfill":
         allowed_count_keys += ({"lead"},)
     if not isinstance(counts, dict) or set(counts) not in allowed_count_keys:
@@ -154,6 +169,13 @@ def validate_manifest(manifest: dict[str, Any], portal_prefix: str) -> None:
                 raise ValueError(f"В snapshot отсутствует {field}")
             normalize_timestamp(manifest[field])
         t0 = datetime.fromisoformat(normalize_timestamp(manifest["t0"]).replace("Z", "+00:00"))
+        profile = manifest.get("snapshot_profile")
+        if profile not in (None, "full-v1"):
+            raise ValueError("Неизвестный snapshot_profile")
+        if profile == "full-v1" and (manifest.get("deal_created_from") is not None
+                or manifest.get("lead_created_from") is not None
+                or manifest.get("activity_scope") != "updated-or-open"):
+            raise ValueError("Некорректный полный snapshot")
         deal_created_from = manifest.get("deal_created_from")
         if deal_created_from is not None:
             if not isinstance(deal_created_from, str):
@@ -169,7 +191,7 @@ def validate_manifest(manifest: dict[str, Any], portal_prefix: str) -> None:
             lead_start = datetime.fromisoformat(normalize_timestamp(lead_created_from).replace("Z", "+00:00"))
             if lead_start > t0:
                 raise ValueError("lead_created_from следует за t0")
-        elif counts.get("lead", 0):
+        elif counts.get("lead", 0) and profile != "full-v1":
             raise ValueError("Для лидов в snapshot требуется lead_created_from")
         if datetime.fromisoformat(manifest["catchup_to"].replace("Z", "+00:00")) < datetime.fromisoformat(manifest["t0"].replace("Z", "+00:00")):
             raise ValueError("catchup_to предшествует t0")
@@ -194,7 +216,7 @@ def validate_event(event: dict[str, Any], ref: dict[str, Any], portal: str) -> s
     if not isinstance(payload, dict) or not isinstance(bindings, list) or event.get("operation") != "upsert":
         raise ValueError("Некорректная операция или payload события")
     entity = ref["entity"]
-    if entity in {"stage", "source"}:
+    if entity in {"stage", "source", "lead_status"}:
         a, b = payload.get("ENTITY_ID"), payload.get("STATUS_ID")
         if a is None or b is None:
             raise ValueError("Составная сущность не содержит identity")
@@ -208,7 +230,7 @@ def validate_event(event: dict[str, Any], ref: dict[str, Any], portal: str) -> s
     if algorithm == 3 and any("|" in part or "/" in part for part in (portal, entity, identity)):
         raise ValueError("Недопустимый разделитель в legacy identity")
     if algorithm == 4:
-        if entity in {"stage", "source"}:
+        if entity in {"stage", "source", "lead_status"}:
             components = identity.split(":")
             if len(components) != 2 or any(not c for c in components):
                 raise ValueError("Составная identity должна содержать два компонента")

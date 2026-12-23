@@ -72,7 +72,7 @@ def _manifest(s3, config, key: str, expected_sha: str | None, deadline=None):
 
 def _base_snapshot(s3, config, state, deadline=None):
     manifest, digest = _manifest(s3, config, state["base_manifest_key"], state["base_manifest_sha256"], deadline)
-    if manifest["mode"] != "local_snapshot" or manifest["epoch_id"] != state["epoch_id"]:
+    if manifest["mode"] not in ("local_snapshot", "local_archive_snapshot") or manifest["epoch_id"] != state["epoch_id"]:
         raise ValueError("Базовый манифест не соответствует epoch state.json")
     return manifest, digest
 
@@ -153,7 +153,7 @@ def _verify_ref(s3, config, ref, deadline=None):
     return event, entity_key, actual_sha
 
 
-def _apply_ref(s3, config, checkpoint, mappings, ref, mapping_version, store, deadline=None):
+def _apply_ref(s3, config, checkpoint, mappings, ref, mapping_version, store, deadline=None, archive=None):
     _ensure_deadline(deadline)
     key = ref["key"]
     if not key.startswith(config.events_prefix):
@@ -173,11 +173,34 @@ def _apply_ref(s3, config, checkpoint, mappings, ref, mapping_version, store, de
             and previous["graph_uri"] == graph_uri and previous["mapping_version"] == mapping_version
             and not previous["deleted"]):
         return entity_key, "skipped"
-    event, entity_key, actual_sha = _verify_ref(s3, config, ref, deadline)
+    if archive and archive.contains(key, ref["sha256"]):
+        event, entity_key, actual_sha = archive.verify(ref)
+    else:
+        event, entity_key, actual_sha = _verify_ref(s3, config, ref, deadline)
     graph_uri = entity_graph_uri(config.graph_namespace, entity_key)
     previous = checkpoint.get_entity(entity_key)
     if previous and is_stale(event.get("source_modified_at"), previous["source_modified_at"]):
         return entity_key, "stale"
+    # A queued historical deal at the same modification time may predate
+    # LEAD_ID. Preserve a recovered link when replaying that event.
+    if (ref["entity"] == "deal" and previous and not previous["deleted"]
+            and event.get("source_modified_at") is not None
+            and event["source_modified_at"] == previous["source_modified_at"]
+            and "LEAD_ID" not in event["payload"] and previous["source_key"]
+            and previous["source_key"] != key):
+        old_key = previous["source_key"]
+        old_body = (archive.read({"key": old_key, "sha256": previous["sha256"]})
+                    if archive and archive.contains(old_key, previous["sha256"])
+                    else _read(s3, config, old_key, config.max_event_bytes, deadline))
+        if sha256(old_body) != previous["sha256"]:
+            raise ValueError("SHA-256 предыдущего события не совпадает")
+        old_event = object_json(old_body, previous["source_key"])
+        old_ref = {"entity": "deal", "key": previous["source_key"],
+                   "event_id": previous["event_id"],
+                   "graph_id": f"urn:bitrix24:graph:{config.portal_id}:{previous['event_id']}"}
+        validate_event(old_event, old_ref, config.portal_id)
+        if str(old_event["payload"].get("LEAD_ID") or "").isdigit() and int(old_event["payload"]["LEAD_ID"]) > 0:
+            return entity_key, "stale"
     if (previous and previous["source_key"] == key and previous["sha256"] == actual_sha
             and previous["event_id"] == event["event_id"]
             and previous["graph_uri"] == graph_uri
@@ -254,7 +277,7 @@ def _apply_manifest(s3, config, checkpoint, mappings, entry, mapping_version, st
              reconciliation_deleted)
 
 
-def _reproject_active(s3, config, checkpoint, mappings, mapping_version, store, deadline=None):
+def _reproject_active(s3, config, checkpoint, mappings, mapping_version, store, deadline=None, archive=None):
     for row in checkpoint.active_entities():
         if row["mapping_version"] == mapping_version:
             continue
@@ -269,10 +292,12 @@ def _reproject_active(s3, config, checkpoint, mappings, mapping_version, store, 
                "graph_id": f"urn:bitrix24:graph:{config.portal_id}:{event_id}",
                "key": key, "sha256": row["sha256"]}
         try:
-            _apply_ref(s3, config, checkpoint, mappings, ref, mapping_version, store, deadline)
+            _apply_ref(s3, config, checkpoint, mappings, ref, mapping_version, store, deadline, archive=archive)
         except ClientError as exc:
             code = str((exc.response.get("Error") or {}).get("Code", ""))
             if code in {"NoSuchKey", "404", "NotFound"}:
+                if archive is not None:
+                    raise RuntimeError("Исходное событие недоступно для перепроекции") from exc
                 LOG.warning("Событие %s недоступно для перепроекции; существующий RDF граф сохранён", key)
                 continue
             raise RuntimeError("Перепроекция остановлена: исходный v2 объект недоступен") from exc
@@ -302,46 +327,62 @@ def run_cycle_v2(s3, config, checkpoint, mappings, store, state=None, deadline=N
     saved_base_sha = checkpoint.get_meta("base_manifest_sha256")
     if saved_epoch == state["epoch_id"] and saved_base_sha not in (None, base_sha):
         raise RuntimeError("Checkpoint и base snapshot SHA конфликтуют внутри одной epoch")
-    if saved_epoch != state["epoch_id"] or saved_base_sha != base_sha:
-        _apply_manifest(s3, config, checkpoint, mappings,
-                        (state["base_manifest_key"], base, base_sha), mapping_version,
-                        store, deadline, progress)
-    elif not config.fast_resume:
-        for ref in base["objects"]:
-            _verify_ref(s3, config, ref, deadline)
+    archive = None
+    if base.get("contract_version") == 3:
+        if saved_epoch != state["epoch_id"] or saved_base_sha != base_sha:
+            raise RuntimeError("Требуется проверенный локальный bootstrap архива")
+        if checkpoint.get_meta("snapshot_archive_sha256") != base["archive_sha256"]:
+            raise RuntimeError("Checkpoint archive identity mismatch")
+        from .archive import LocalArchive
+        archive = LocalArchive(config, base, base_sha)
+    try:
+        if archive and not config.fast_resume:
+            for ref in base["objects"]:
+                archive.read(ref)
+        if saved_epoch != state["epoch_id"] or saved_base_sha != base_sha:
+            _apply_manifest(s3, config, checkpoint, mappings,
+                            (state["base_manifest_key"], base, base_sha), mapping_version,
+                            store, deadline, progress)
+        elif not config.fast_resume and archive is None:
+            for ref in base["objects"]:
+                _verify_ref(s3, config, ref, deadline)
 
-    chain = _chain(s3, config, state, checkpoint, deadline)
-    total_objects = len(base["objects"]) + sum(len(manifest["objects"]) for _, manifest, _ in chain)
-    if total_objects > config.max_objects_per_cycle:
-        raise ValueError(f"Snapshot + цепочка превышают max_objects_per_cycle={config.max_objects_per_cycle}")
-    for key, manifest, digest in chain:
-        # The checkpoint may already include this exact chain prefix.
-        if (checkpoint.get_meta("applied_tip_run_id") == manifest["run_id"]
-                and checkpoint.get_meta("applied_tip_manifest_sha256") == digest
-                and checkpoint.get_meta("epoch_id") == state["epoch_id"]):
-            if not config.fast_resume:
-                for ref in manifest["objects"]:
-                    _verify_ref(s3, config, ref, deadline)
-            continue
-        _apply_manifest(s3, config, checkpoint, mappings, (key, manifest, digest),
-                        mapping_version, store, deadline, progress)
-    if progress:
-        progress(state="running", phase="reprojecting", run_id=None,
-                 progress_current=0, progress_total=0)
-    LOG.info("Reprojecting entities with changed mappings")
-    _reproject_active(s3, config, checkpoint, mappings, mapping_version, store, deadline)
-    _ensure_deadline(deadline)
-    checkpoint.set_meta("observed_state_revision", str(state["revision"]))
-    checkpoint.set_meta("observed_state_sha256", state_sha)
-    checkpoint.set_meta("mapping_version", mapping_version)
-    LOG.info("Cycle completed: epoch_id=%s revision=%s applied_tip_run_id=%s",
-             state["epoch_id"], state["revision"], state["tip_run_id"] or "none")
-    return state
+        chain = _chain(s3, config, state, checkpoint, deadline)
+        total_objects = len(base["objects"]) + sum(len(manifest["objects"]) for _, manifest, _ in chain)
+        if total_objects > config.max_objects_per_cycle:
+            raise ValueError(f"Snapshot + цепочка превышают max_objects_per_cycle={config.max_objects_per_cycle}")
+        for key, manifest, digest in chain:
+            # The checkpoint may already include this exact chain prefix.
+            if (checkpoint.get_meta("applied_tip_run_id") == manifest["run_id"]
+                    and checkpoint.get_meta("applied_tip_manifest_sha256") == digest
+                    and checkpoint.get_meta("epoch_id") == state["epoch_id"]):
+                if not config.fast_resume:
+                    for ref in manifest["objects"]:
+                        _verify_ref(s3, config, ref, deadline)
+                continue
+            _apply_manifest(s3, config, checkpoint, mappings, (key, manifest, digest),
+                            mapping_version, store, deadline, progress)
+        if progress:
+            progress(state="running", phase="reprojecting", run_id=None,
+                     progress_current=0, progress_total=0)
+        LOG.info("Reprojecting entities with changed mappings")
+        _reproject_active(s3, config, checkpoint, mappings, mapping_version, store, deadline, archive=archive)
+        _ensure_deadline(deadline)
+        checkpoint.set_meta("observed_state_revision", str(state["revision"]))
+        checkpoint.set_meta("observed_state_sha256", state_sha)
+        checkpoint.set_meta("mapping_version", mapping_version)
+        LOG.info("Cycle completed: epoch_id=%s revision=%s applied_tip_run_id=%s",
+                 state["epoch_id"], state["revision"], state["tip_run_id"] or "none")
+        return state
+    finally:
+        if archive is not None:
+            archive.close()
+
 
 
 def apply_backfill_manifest(s3, config, checkpoint, mappings, store,
                             manifest_key: str, manifest_sha256: str) -> dict:
-    """Explicitly apply one verified lead-only backfill, outside the v2 chain."""
+    """Explicitly apply a verified single-entity backfill outside the v2 chain."""
     if not manifest_key.startswith(config.runs_prefix) or not manifest_key.endswith("/manifest.json"):
         raise ValueError("Backfill manifest key is outside the configured runs prefix")
     manifest, digest = _manifest(s3, config, manifest_key, manifest_sha256)
@@ -349,19 +390,33 @@ def apply_backfill_manifest(s3, config, checkpoint, mappings, store,
         raise ValueError("Explicit backfill command requires mode=backfill")
     if manifest_key != f"{config.runs_prefix}{manifest['run_id']}/manifest.json":
         raise ValueError("Backfill manifest key does not match run_id")
-    if any(ref["entity"] != "lead" for ref in manifest["objects"]):
-        raise ValueError("Backfill manifest may contain lead objects only")
-    if set(manifest["counts"]) - {"lead"} or manifest["counts"].get("lead", 0) != len(manifest["objects"]):
-        raise ValueError("Backfill counts do not match lead-only objects")
+    entities = {ref["entity"] for ref in manifest["objects"]}
+    if len(entities) != 1 or not entities <= {"lead", "deal"}:
+        raise ValueError("Backfill must contain only lead or only deal objects")
+    entity = next(iter(entities))
+    if (set(manifest["counts"]) - {entity} and
+            any(value for name, value in manifest["counts"].items() if name != entity)):
+        raise ValueError("Backfill counts contain other entities")
+    if manifest["counts"].get(entity, 0) != len(manifest["objects"]):
+        raise ValueError("Backfill counts do not match objects")
+    if checkpoint.get_meta("epoch_id") != manifest["epoch_id"]:
+        raise ValueError("Backfill epoch differs from checkpoint")
     old_sha = checkpoint.backfill_sha(manifest_key)
     if old_sha is not None and old_sha != digest:
         raise RuntimeError("Backfill manifest key was already applied with a different SHA-256")
+    if len(manifest["objects"]) > min(config.max_objects_per_run, config.max_objects_per_cycle):
+        raise ValueError("Backfill exceeds configured object limit")
+    # Verify the entire manifest before modifying any graph, including on replay.
+    for ref in manifest["objects"]:
+        _verify_ref(s3, config, ref)
+    counts = {"applied": 0, "skipped": 0, "stale": 0}
+    mapping_version = mapping_fingerprint(config, mappings)
     for ref in manifest["objects"]:
         # Always revalidate S3 objects on explicit replay; stale protection prevents rollback.
-        _apply_ref(s3, config, checkpoint, mappings, ref,
-                   mapping_fingerprint(config, mappings), store)
+        _, outcome = _apply_ref(s3, config, checkpoint, mappings, ref, mapping_version, store)
+        counts[outcome] += 1
     checkpoint.save_backfill(manifest_key, digest, manifest.get("created_at") or "")
     checkpoint.save_run(manifest["run_id"], manifest_key, manifest.get("created_at"), "backfill")
     return {"run_id": manifest["run_id"], "manifest_key": manifest_key,
             "manifest_sha256": digest, "objects": len(manifest["objects"]),
-            "already_applied": old_sha == digest}
+            "already_applied": old_sha == digest, **counts}

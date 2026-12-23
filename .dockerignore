@@ -14,3 +14,9 @@ cccr_pipeline
 **/*.log
 cccr_engine/SaxonCHE*
 cccr_engine/SaxonCCoreHE
+
+# Local checkpoints, backups and private configuration
+local-data
+**/*.sqlite
+**/*.tar
+**/*service-account-key*.json

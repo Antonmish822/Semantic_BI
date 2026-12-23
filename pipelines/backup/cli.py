@@ -129,7 +129,7 @@ class LoaderBarrier:
         except (OSError, ValueError):
             return {}
 
-    def acquire(self, offline: bool = False) -> dict:
+    def acquire(self, offline: bool = False, allow_failed_cycle: bool = False) -> dict:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if offline:
             self.offline_lock = self.lock_path.open("a+")
@@ -140,7 +140,10 @@ class LoaderBarrier:
                 self.offline_lock = None
                 raise RuntimeError("Загрузчик всё ещё владеет checkpoint; offline backup/restore отменён") from exc
             status = self._status()
-            if status.get("state") not in {"waiting", "idle", "paused"}:
+            allowed = {"waiting", "idle", "paused"}
+            if allow_failed_cycle:
+                allowed.add("error")
+            if status.get("state") not in allowed:
                 fcntl.flock(self.offline_lock.fileno(), fcntl.LOCK_UN)
                 self.offline_lock.close()
                 self.offline_lock = None
@@ -263,6 +266,11 @@ def verify_package(directory: Path) -> tuple[dict, Path, Path]:
         if (not path.is_file() or path.stat().st_size != artifacts[name].get("bytes")
                 or sha256(path) != expected):
             raise ValueError(f"Проверка SHA-256 не прошла для {name}: {path}")
+    if "snapshot_archive" in artifacts:
+        item = artifacts["snapshot_archive"]
+        path = package_file(directory, item["path"])
+        if not path.is_file() or path.stat().st_size != item["bytes"] or sha256(path) != item["sha256"]:
+            raise ValueError("Snapshot archive checksum mismatch")
     backend = manifest.get("store", {}).get("backend")
     archive_format = artifacts["store"].get("format")
     if (backend, archive_format) == ("graphdb", "graphdb-native-tar"):
@@ -276,6 +284,9 @@ def verify_package(directory: Path) -> tuple[dict, Path, Path]:
         raise ValueError(f"Checkpoint backup не привязан к {backend}")
     if safe_url(checkpoint["meta"].get("store_identity", "")) != manifest.get("store", {}).get("identity"):
         raise ValueError("Checkpoint identity не совпадает с manifest backup")
+    archive_sha = checkpoint["meta"].get("snapshot_archive_sha256")
+    if archive_sha and artifacts.get("snapshot_archive", {}).get("sha256") != archive_sha:
+        raise ValueError("Snapshot archive identity differs from checkpoint")
     sync = manifest.get("sync", {})
     if (checkpoint["meta"].get("checkpoint_version") != "2"
             or checkpoint["meta"].get("contract_version") != "2"
@@ -287,7 +298,7 @@ def verify_package(directory: Path) -> tuple[dict, Path, Path]:
     return manifest, store_path, checkpoint_path
 
 
-def create_backup(config, raw: dict, output: Path, barrier_timeout: int, offline: bool = False) -> Path:
+def create_backup(config, raw: dict, output: Path, barrier_timeout: int, offline: bool = False, allow_failed_cycle: bool = False) -> Path:
     adapter = store_adapter(config, raw)
     if config.backend == "graphdb":
         adapter.ensure_admin_access()
@@ -297,7 +308,7 @@ def create_backup(config, raw: dict, output: Path, barrier_timeout: int, offline
         server_info = adapter.ensure_access()
         store_name = adapter.dataset
     barrier = LoaderBarrier(config.checkpoint_path, barrier_timeout)
-    status = barrier.acquire(offline=offline)
+    status = barrier.acquire(offline=offline, allow_failed_cycle=allow_failed_cycle)
     staging = None
     try:
         output.mkdir(parents=True, exist_ok=True)
@@ -344,6 +355,15 @@ def create_backup(config, raw: dict, output: Path, barrier_timeout: int, offline
             "checkpoint": {"path": "checkpoint.sqlite", "bytes": checkpoint_file.stat().st_size,
                            "sha256": sha256(checkpoint_file), "format": "sqlite"},
         }
+        archive_sha = checkpoint_info["meta"].get("snapshot_archive_sha256")
+        if archive_sha:
+            source_archive = config.snapshot_archive
+            if not source_archive or sha256(source_archive) != archive_sha:
+                raise ValueError("Snapshot archive is missing or differs from checkpoint")
+            archive_file = staging / "snapshot-events.zip"
+            shutil.copyfile(source_archive, archive_file)
+            files["snapshot_archive"] = {"path": archive_file.name, "bytes": archive_file.stat().st_size,
+                                         "sha256": sha256(archive_file), "format": "zip"}
         store_manifest = {"backend": config.backend, "target": store_name,
                           "endpoint": safe_url(config.store_url),
                           "identity": safe_url(expected_identity),
@@ -360,6 +380,7 @@ def create_backup(config, raw: dict, output: Path, barrier_timeout: int, offline
                      **v2_sync,
                      "mode": status.get("mode"),
                      "mapping_versions": checkpoint_info["mapping_versions"]},
+            "capture_status": status.get("state"),
             "rdf": rdf_stats,
             "checkpoint": {"integrity": checkpoint_info["integrity"],
                            "entity_rows": checkpoint_info["entity_rows"],
@@ -371,7 +392,7 @@ def create_backup(config, raw: dict, output: Path, barrier_timeout: int, offline
         }
         (staging / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
                                                  encoding="utf-8")
-        checksums = [f"{files[key]['sha256']}  {files[key]['path']}" for key in ("store", "checkpoint")]
+        checksums = [f"{item['sha256']}  {item['path']}" for item in files.values()]
         (staging / "SHA256SUMS").write_text("\n".join(checksums) + "\n", encoding="ascii")
         assign_package_owner(staging)
         os.replace(staging, final_dir)
@@ -402,6 +423,24 @@ def restore_backup(config, raw: dict, directory: Path, confirmation: str,
     expected_identity = make_store(config).endpoint
     if manifest.get("store", {}).get("identity") != safe_url(expected_identity):
         raise ValueError(f"Backup привязан к другому {backend} endpoint; перепривязка не поддерживается")
+    if "snapshot_archive" in manifest.get("artifacts", {}):
+        if not config.snapshot_archive:
+            raise ValueError("Snapshot archive destination is required")
+        import shutil
+        item = manifest["artifacts"]["snapshot_archive"]
+        source = package_file(directory, item["path"])
+        target = config.snapshot_archive
+        if target.exists():
+            if sha256(target) != item["sha256"]:
+                raise ValueError("Destination snapshot archive differs")
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = target.with_name(target.name + ".restore.tmp")
+            shutil.copyfile(source, temporary)
+            if sha256(temporary) != item["sha256"]:
+                temporary.unlink()
+                raise ValueError("Restored snapshot archive checksum mismatch")
+            os.replace(temporary, target)
     if backend == "graphdb":
         adapter.ensure_admin_access()
     else:
@@ -477,6 +516,8 @@ def main(argv=None) -> None:
     create = sub.add_parser("create", help="Создать согласованный RDF store backup и checkpoint")
     create.add_argument("--output", type=Path, default=Path("/backups"))
     create.add_argument("--offline", action="store_true", help="Загрузчик заранее остановлен; занять checkpoint lock")
+    create.add_argument("--allow-failed-cycle", action="store_true",
+                        help="Разрешить offline-снимок после ошибки цикла с проверкой совпадения status/checkpoint")
     verify = sub.add_parser("verify", help="Проверить целостность готового backup-пакета")
     verify.add_argument("package", type=Path)
     restore = sub.add_parser("restore", help="Восстановить RDF-хранилище и checkpoint из одного пакета")
@@ -506,7 +547,9 @@ def main(argv=None) -> None:
     config_path = args.config.resolve()
     config, raw = read_yaml_config(config_path)
     if args.command == "create":
-        print(create_backup(config, raw, args.output.resolve(), args.pause_timeout, args.offline))
+        if args.allow_failed_cycle and not args.offline:
+            parser.error("--allow-failed-cycle requires --offline")
+        print(create_backup(config, raw, args.output.resolve(), args.pause_timeout, args.offline, args.allow_failed_cycle))
     elif args.command == "restore":
         restore_backup(config, raw, args.package.resolve(), args.confirm_repository or args.confirm_dataset,
                        args.pause_timeout, args.offline)

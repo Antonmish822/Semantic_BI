@@ -10,6 +10,7 @@
 
 ## Планы и проверка
 
+- [Рекомендации по семантике Bitrix24 в CCCR](plans/BITRIX24_CCCR_SEMANTICS_RECOMMENDATIONS.md)
 - [План рефакторинга](plans/ARCHITECTURE_REFACTOR_PLAN.md)
 - [Требования и результаты проверки](plans/testing_requirements.md)
 - [План синхронизации](plans/s3_to_fuseki_sync_plan.md)
