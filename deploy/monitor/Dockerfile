@@ -6,6 +6,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /app
 COPY rdf_store_monitor/pyproject.toml rdf_store_monitor/uv.lock ./
 RUN uv sync --locked --no-dev
+COPY pipelines/bitrix24/audit/reports.py ./audit_reports.py
 COPY rdf_store_monitor/server.py ./server.py
 COPY rdf_store_monitor/queries ./queries
 COPY rdf_store_monitor/static ./static

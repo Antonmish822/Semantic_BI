@@ -23,6 +23,19 @@
     </dl></article>
   </section>
   <section class="panel"><h2>Графы по типам</h2><table><thead><tr><th>Тип</th><th class="num">Графы</th><th class="num hide-mobile">С датой изменения</th><th>Последний createdAt</th><th>Последний modifiedAt</th></tr></thead><tbody id="types"><tr><td colspan="5" class="muted">Загрузка…</td></tr></tbody></table></section>
+  <section class="panel" style="margin-top:16px;overflow:auto">
+    <h2>Ежедневный аудит</h2>
+    <p id="audit-status" role="status">Нет данных</p>
+    <p id="audit-meta" class="muted"></p>
+    <p id="audit-budget"></p>
+    <h3>Счётчики</h3>
+    <table><thead><tr><th>Показатель</th><th>Bitrix24</th><th>Локально</th><th>Разница</th><th>Статус</th></tr></thead><tbody id="audit-counts"></tbody></table>
+    <h3>Проверки</h3>
+    <table><thead><tr><th>Проверка</th><th>Покрытие</th><th>Результат</th><th>Причина</th></tr></thead><tbody id="audit-checks"></tbody></table>
+    <h3>История за 30 дней</h3>
+    <label>Статус <select id="audit-filter"><option value="">Все</option><option>ok</option><option>pending</option><option>mismatch</option><option>incomplete</option><option>error</option></select></label>
+    <div id="audit-history"></div><pre id="audit-detail" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  </section>
   <div class="footer"><span>Данные обновляются автоматически каждые 20 секунд</span><span>Интерфейс только для чтения</span></div>
 </main>
 <script>
@@ -36,6 +49,14 @@ function render(d){const s=d.sync||{},x=d.exporter||{},f=d.store||{};const state
   const alerts=[];if(s.state==='error')alerts.push('Загрузчик сообщил об ошибке цикла.');if(s.state==='stale')alerts.push('Статус загрузчика устарел: проверьте контейнер и журнал.');if(s.caught_up===false)alerts.push('Checkpoint отстаёт от последнего завершённого run в S3.');if(x.state==='unavailable')alerts.push('Не удалось прочитать состояние экспортёра в S3: '+(x.reason||'ошибка'));if(x.run_status&&x.run_status!=='complete')alerts.push('Последний exporter run не завершён: '+x.run_status+'.');if(!ok)alerts.push(storeName+' недоступен или SPARQL-запрос завершился ошибкой.');const a=document.getElementById('alert');a.textContent=alerts.join(' ');a.className='alert'+(s.state==='error'||!ok?' error':'');a.style.display=alerts.length?'block':'none';set('checked','Сводка: '+fmtDate(d.checked_at))}
 async function load(){const b=document.getElementById('refresh');b.disabled=true;try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();if(!r.ok)throw Error(d.error||'Не удалось получить сводку');render(d)}catch(e){const a=document.getElementById('alert');a.textContent=e.message;a.className='alert error';a.style.display='block'}finally{b.disabled=false}}
 document.getElementById('refresh').addEventListener('click',load);load();setInterval(load,20000);
+
+const auditLabels={ok:'Успешно',pending:'Ожидает сверки',mismatch:'Расхождение',incomplete:'Неполно',error:'Ошибка',stale:'Устарело',unknown:'Нет данных'};
+let auditHistory=[], auditReceived=null;
+function auditRows(id,rows){const el=document.getElementById(id);el.replaceChildren();for(const row of rows){const tr=document.createElement('tr');for(const val of row){const td=document.createElement('td');td.textContent=val??'—';tr.append(td)}el.append(tr)}}
+function historyView(){const el=document.getElementById('audit-history');el.replaceChildren();const filter=document.getElementById('audit-filter').value;for(const r of auditHistory.filter(x=>!filter||x.status===filter)){const b=document.createElement('button');b.textContent=fmtDate(r.finished_at)+' · '+(auditLabels[r.status]||r.status);b.onclick=async()=>{try{const res=await fetch('/api/audit/runs/'+encodeURIComponent(r.audit_id));if(!res.ok)throw Error();set('audit-detail',JSON.stringify(await res.json(),null,2))}catch{set('audit-detail','Отчёт недоступен')}};el.append(b)}}
+async function loadAudit(){try{const [a,h]=await Promise.all([fetch('/api/audit/status',{cache:'no-store'}),fetch('/api/audit/history',{cache:'no-store'})]);if(!a.ok||!h.ok)throw Error();const d=await a.json(),hist=await h.json(),r=d.latest||{};auditReceived=new Date().toISOString();set('audit-status',(auditLabels[d.status]||d.status)+(d.running?' · Выполняется':''));document.getElementById('audit-status').style.color=d.status==='ok'?'var(--green)':d.status==='mismatch'||d.status==='error'?'var(--red)':'var(--amber)';set('audit-meta','Последний запуск: '+fmtDate(r.finished_at)+' · Следующий: '+fmtDate(d.next_scheduled_at)+' · Revision: '+(r.target?.revision??'—')+' · Получено: '+fmtDate(auditReceived));set('audit-budget','REST: '+(r.budget?.rest_subrequests??'—')+' / '+(r.budget?.limit??'—'));const checks=r.checks||[];auditRows('audit-counts',checks.filter(x=>x.remote!=null||x.local!=null).map(x=>[x.id,x.remote,x.local,x.difference,auditLabels[x.status]]));auditRows('audit-checks',checks.map(x=>[x.id,x.checked==null?'—':x.checked+'/'+(x.planned??'—'),auditLabels[x.status],x.reason]));auditHistory=hist.runs||[];historyView()}catch{set('audit-meta','Ошибка обновления аудита. Предыдущие данные получены: '+fmtDate(auditReceived))}}
+document.getElementById('audit-filter').onchange=historyView;
+document.getElementById('refresh').addEventListener('click',loadAudit);loadAudit();setInterval(loadAudit,60000);
 </script>
 </body>
 </html>

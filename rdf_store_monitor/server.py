@@ -11,13 +11,15 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, quote_plus, urlsplit
+from urllib.parse import quote, quote_plus, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
 CACHE_SECONDS = 20
 CACHE: dict[str, object] = {"at": 0.0, "payload": None}
 CACHE_LOCK = threading.Lock()
+OVERVIEW_STORE = {"at": 0.0, "busy": False, "data": None}
+OVERVIEW_LOCK = threading.Lock()
 
 
 def load_dotenv() -> None:
@@ -270,17 +272,34 @@ def exporter_status() -> dict[str, object]:
                 "checked_at": datetime.now(timezone.utc).isoformat()}
 
 
+def cached_monitor_stats() -> dict[str, object]:
+    # Share one expensive RDF query sequence across browser sessions.
+    client = create_store_client()
+    client.timeout = max(client.timeout, 180)
+    with OVERVIEW_LOCK:
+        if not OVERVIEW_STORE["busy"] and time.monotonic() - OVERVIEW_STORE["at"] > 300:
+            OVERVIEW_STORE["busy"] = True
+            def refresh():
+                started = time.monotonic()
+                try:
+                    data = client.monitor_stats()
+                    data["query_seconds"] = round(time.monotonic() - started, 3)
+                except (HTTPError, URLError, TimeoutError, ValueError, KeyError, OSError):
+                    data = {"available": False, "backend": client.backend,
+                            "backend_name": client.backend_name, "error": "store_unavailable",
+                            "checked_at": datetime.now(timezone.utc).isoformat()}
+                finally:
+                    with OVERVIEW_LOCK:
+                        if "data" in locals():
+                            OVERVIEW_STORE["data"] = data
+                        OVERVIEW_STORE["at"] = time.monotonic()
+                        OVERVIEW_STORE["busy"] = False
+            threading.Thread(target=refresh, daemon=True).start()
+        return dict(OVERVIEW_STORE["data"] or {"available": False, "backend_name": client.backend_name,
+                                              "error": "store_query_pending"})
+
 def get_overview() -> dict[str, object]:
-    store_client = create_store_client()
-    started = time.monotonic()
-    try:
-        store = store_client.monitor_stats()
-    except (HTTPError, URLError, TimeoutError, ValueError, KeyError, OSError) as exc:
-        store = {"available": False, "backend": store_client.backend,
-                 "backend_name": store_client.backend_name,
-                 "error": type(exc).__name__,
-                 "checked_at": datetime.now(timezone.utc).isoformat()}
-    store["query_seconds"] = round(time.monotonic() - started, 3)
+    store = cached_monitor_stats()
     sync = loader_status()
     exporter = exporter_status()
     checkpoint_run = sync.get("last_run_id", sync.get("applied_tip_run_id"))
@@ -313,6 +332,23 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path in {"/", "/index.html"}:
             self._send_file(ROOT / "static" / "index.html", "text/html; charset=utf-8")
+        elif path.startswith("/api/audit/"):
+            try:
+                from audit_reports import api
+            except ImportError:
+                from pipelines.bitrix24.audit.reports import api
+            try:
+                root = os.environ.get("AUDIT_REPORT_DIR", "/var/lib/semantic-bi/audit-reports")
+                query = parse_qs(urlsplit(self.path).query)
+                limit = int(query.get("limit", ["30"])[0])
+                identity = {"repository": os.environ.get("GRAPHDB_REPOSITORY"),
+                            "portal_id": os.environ.get("S3_PORTAL_ID")}
+                current = loader_status()
+                identity.update({k: current.get(k) for k in ("epoch_id", "base_manifest_sha256")})
+                data = api(root, path, limit, identity)
+                self._send(200, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            except (OSError, ValueError, KeyError, TypeError):
+                self._send(404, b'{"error":"audit_unavailable"}', "application/json; charset=utf-8")
         elif path == "/api/stats":
             try:
                 body = json.dumps(get_stats(), ensure_ascii=False).encode("utf-8")

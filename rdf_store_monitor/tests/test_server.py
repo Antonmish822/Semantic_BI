@@ -88,7 +88,7 @@ class StoreClientRequestTests(unittest.TestCase):
             "modifiedGraphs": {"value": "2"},
         }]
 
-        with patch.object(client, "select", side_effect=[graph_rows, modified_rows]) as select:
+        with patch.object(client, "select", side_effect=[graph_rows, modified_rows, []]) as select:
             result = client.monitor_stats()
 
         self.assertTrue(result["available"])
@@ -104,7 +104,8 @@ class StoreClientRequestTests(unittest.TestCase):
         sync = {"state": "waiting", "last_run_id": "run-1"}
         exporter = {"state": "available", "last_run_id": "run-1", "run_status": "complete"}
 
-        with (patch.object(server, "create_store_client", return_value=client),
+        with (patch.object(server, "cached_monitor_stats", return_value={
+                  "available": False, "backend_name": "GraphDB", "error": "store_unavailable"}),
               patch.object(server, "loader_status", return_value=sync.copy()),
               patch.object(server, "exporter_status", return_value=exporter)):
             overview = server.get_overview()
@@ -113,7 +114,7 @@ class StoreClientRequestTests(unittest.TestCase):
         self.assertEqual(overview["exporter"], exporter)
         self.assertFalse(overview["store"]["available"])
         self.assertEqual(overview["store"]["backend_name"], "GraphDB")
-        self.assertEqual(overview["store"]["error"], "URLError")
+        self.assertEqual(overview["store"]["error"], "store_unavailable")
 
 
 if __name__ == "__main__":
